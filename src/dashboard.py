@@ -5,6 +5,7 @@ import pandas as pd
 import numpy as np
 import plotly.graph_objects as go
 import os
+import requests
 
 # ==========================================
 # PAGE CONFIGURATION
@@ -23,6 +24,58 @@ try:
     st_autorefresh(interval=3000, key="circuitiq_refresh")
 except ImportError:
     pass
+
+
+# ==========================================
+# THINGSPEAK LIVE SENSOR DATA
+# ==========================================
+
+THINGSPEAK_CHANNEL_ID = "3632719"
+THINGSPEAK_FEEDS_URL = (
+    f"https://api.thingspeak.com/channels/{THINGSPEAK_CHANNEL_ID}/feeds.json"
+)
+
+@st.cache_data(ttl=10)
+def fetch_thingspeak_data():
+    """Fetch recent ESP32 readings from the private ThingSpeak channel."""
+    try:
+        read_key = st.secrets.get("THINGSPEAK_READ_API_KEY", "")
+    except Exception:
+        read_key = ""
+    if not read_key:
+        return pd.DataFrame(), "ThingSpeak Read API Key is not configured in app Secrets."
+
+    try:
+        response = requests.get(
+            THINGSPEAK_FEEDS_URL,
+            params={"api_key": read_key, "results": 100},
+            timeout=12
+        )
+        response.raise_for_status()
+        feeds = response.json().get("feeds", [])
+        if not feeds:
+            return pd.DataFrame(), "ThingSpeak has no readings yet."
+
+        live = pd.DataFrame(feeds).rename(columns={
+            "field1": "Voltage (V)",
+            "field2": "Current (mA)",
+            "field3": "Sensor Reading"
+        })
+        required = ["created_at", "Voltage (V)", "Current (mA)", "Sensor Reading"]
+        if not all(column in live.columns for column in required):
+            return pd.DataFrame(), "ThingSpeak fields 1, 2 and 3 are not configured as expected."
+
+        timestamps = pd.to_datetime(live["created_at"], errors="coerce", utc=True)
+        live["Date and Time"] = timestamps.dt.tz_convert("Asia/Kolkata").dt.strftime("%Y-%m-%d %H:%M:%S")
+        for column in ["Voltage (V)", "Current (mA)", "Sensor Reading"]:
+            live[column] = pd.to_numeric(live[column], errors="coerce")
+        live = live.dropna(subset=["Date and Time", "Voltage (V)", "Current (mA)", "Sensor Reading"])
+        live = live.sort_values("Date and Time").reset_index(drop=True)
+        return live, None
+    except requests.RequestException as exc:
+        return pd.DataFrame(), f"ThingSpeak connection failed: {exc}"
+    except (ValueError, KeyError, TypeError) as exc:
+        return pd.DataFrame(), f"ThingSpeak data could not be parsed: {exc}"
 
 # ==========================================
 # PURPLE HOLOGRAPHIC THEME
@@ -128,46 +181,23 @@ with home_col:
         st.rerun()
 
 # ==========================================
-# ESP32 CONNECTION STATUS (timezone-safe freshness check)
+# ESP32 CONNECTION STATUS (ThingSpeak cloud data)
 # ==========================================
 
-hardware_file = "dataset/esp32_sensor_data.csv"
+hardware, thingspeak_error = fetch_thingspeak_data()
 esp32_online = False
 last_seen_text = "No recent data"
 
-if os.path.exists(hardware_file):
-    try:
-        status_df = pd.read_csv(hardware_file)
-
-        if not status_df.empty and "Date and Time" in status_df.columns:
-            timestamps = pd.to_datetime(
-                status_df["Date and Time"],
-                errors="coerce"
-            ).dropna()
-
-            if not timestamps.empty:
-                # CSV timestamps are recorded in India local time.
-                # Streamlit Cloud may run in UTC, so compare in IST.
-                last_seen = timestamps.max()
-                now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
-
-                age_seconds = (now_ist - last_seen).total_seconds()
-
-                # A future timestamp is invalid; old readings are offline.
-                esp32_online = 0 <= age_seconds <= 12
-
-                if esp32_online:
-                    last_seen_text = (
-                        "Updated just now"
-                        if age_seconds <= 5
-                        else f"Last data {int(age_seconds)}s ago"
-                    )
-                else:
-                    last_seen_text = "No recent hardware readings"
-
-    except Exception:
-        esp32_online = False
-        last_seen_text = "Unable to verify connection"
+if not hardware.empty:
+    latest_timestamp = pd.to_datetime(hardware["Date and Time"].iloc[-1], errors="coerce")
+    if pd.notna(latest_timestamp):
+        now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+        age_seconds = (now_ist - latest_timestamp).total_seconds()
+        esp32_online = 0 <= age_seconds <= 45
+        last_seen_text = (
+            "Updated just now" if age_seconds <= 10
+            else f"Last data {int(max(age_seconds, 0))}s ago"
+        )
 
 if esp32_online:
     st.markdown(
@@ -178,9 +208,8 @@ if esp32_online:
         'box-shadow:0 0 12px #18E6A0"></span>'
         '<b style="color:#18E6A0;font-family:Orbitron,sans-serif;font-size:12px;'
         'letter-spacing:1.5px">ESP32 ONLINE</b>'
-        '<span style="color:#9eb1c7;font-size:11px">Hardware data is being received · '
-        + last_seen_text + '</span></div>',
-        unsafe_allow_html=True
+        '<span style="color:#9eb1c7;font-size:11px">ThingSpeak data received · '
+        + last_seen_text + '</span></div>', unsafe_allow_html=True
     )
 else:
     st.markdown(
@@ -191,10 +220,11 @@ else:
         'box-shadow:0 0 12px #FF1744"></span>'
         '<b style="color:#FF718A;font-family:Orbitron,sans-serif;font-size:12px;'
         'letter-spacing:1.5px">ESP32 OFFLINE</b>'
-        '<span style="color:#b7a4ad;font-size:11px">No recent hardware data received · '
-        + last_seen_text + '</span></div>',
-        unsafe_allow_html=True
+        '<span style="color:#b7a4ad;font-size:11px">No recent ThingSpeak data · '
+        + last_seen_text + '</span></div>', unsafe_allow_html=True
     )
+    if thingspeak_error:
+        st.caption(f"ThingSpeak detail: {thingspeak_error}")
 
 # ==========================================
 # CIRCUITIQ INTERACTIVE 3D ELECTRONICS STAGE
@@ -332,16 +362,6 @@ st.divider()
 
 st.header("🔌 Live Hardware Testing")
 
-hardware_file = "dataset/esp32_sensor_data.csv"
-hardware = pd.DataFrame()
-
-if os.path.exists(hardware_file):
-
-    try:
-        hardware = pd.read_csv(hardware_file)
-    except Exception:
-        hardware = pd.DataFrame()
-
 required_columns = [
     "Date and Time",
     "Voltage (V)",
@@ -401,7 +421,7 @@ else:
 
     st.warning(
         "Waiting for ESP32 hardware readings. "
-        "Check dataset/esp32_sensor_data.csv."
+        "Check the ThingSpeak channel and Read API Key in Streamlit Secrets."
     )
 
 st.caption(
