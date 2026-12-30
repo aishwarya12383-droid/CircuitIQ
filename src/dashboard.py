@@ -128,7 +128,7 @@ with home_col:
         st.rerun()
 
 # ==========================================
-# ESP32 CONNECTION STATUS (based on fresh serial readings)
+# ESP32 CONNECTION STATUS (timezone-safe freshness check)
 # ==========================================
 
 hardware_file = "dataset/esp32_sensor_data.csv"
@@ -138,17 +138,36 @@ last_seen_text = "No recent data"
 if os.path.exists(hardware_file):
     try:
         status_df = pd.read_csv(hardware_file)
+
         if not status_df.empty and "Date and Time" in status_df.columns:
-            timestamps = pd.to_datetime(status_df["Date and Time"], errors="coerce")
-            timestamps = timestamps.dropna()
+            timestamps = pd.to_datetime(
+                status_df["Date and Time"],
+                errors="coerce"
+            ).dropna()
+
             if not timestamps.empty:
-                last_seen = timestamps.iloc[-1]
-                now = pd.Timestamp.now(tz=last_seen.tz) if last_seen.tzinfo else pd.Timestamp.now()
-                age_seconds = max(0.0, (now - last_seen).total_seconds())
-                esp32_online = age_seconds <= 12
-                last_seen_text = "Updated just now" if age_seconds <= 5 else f"Last data {int(age_seconds)}s ago"
+                # CSV timestamps are recorded in India local time.
+                # Streamlit Cloud may run in UTC, so compare in IST.
+                last_seen = timestamps.max()
+                now_ist = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None)
+
+                age_seconds = (now_ist - last_seen).total_seconds()
+
+                # A future timestamp is invalid; old readings are offline.
+                esp32_online = 0 <= age_seconds <= 12
+
+                if esp32_online:
+                    last_seen_text = (
+                        "Updated just now"
+                        if age_seconds <= 5
+                        else f"Last data {int(age_seconds)}s ago"
+                    )
+                else:
+                    last_seen_text = "No recent hardware readings"
+
     except Exception:
-        pass
+        esp32_online = False
+        last_seen_text = "Unable to verify connection"
 
 if esp32_online:
     st.markdown(
@@ -171,9 +190,9 @@ else:
         '<span style="width:9px;height:9px;border-radius:50%;background:#FF4568;'
         'box-shadow:0 0 12px #FF1744"></span>'
         '<b style="color:#FF718A;font-family:Orbitron,sans-serif;font-size:12px;'
-        'letter-spacing:1.5px">ESP32 DISCONNECTED</b>'
-        '<span style="color:#b7a4ad;font-size:11px">Connect the ESP32 and start the serial receiver</span>'
-        '</div>',
+        'letter-spacing:1.5px">ESP32 OFFLINE</b>'
+        '<span style="color:#b7a4ad;font-size:11px">No recent hardware data received · '
+        + last_seen_text + '</span></div>',
         unsafe_allow_html=True
     )
 
